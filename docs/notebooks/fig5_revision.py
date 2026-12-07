@@ -123,13 +123,21 @@ def predicted_log_counts(path, digest, cells, genes):
         return np.log1p(counts)
 
 
-def score_fig5n(directory):
+def score_fig5n(directory, *, fresh_manifest=None):
     """Return raw-log1p metrics per mask and the Fig. 5N gene vectors."""
     seal = load_json(directory / "brainbeacon" / "PREDICTION_SEAL.json")
+    if fresh_manifest is None:
+        arm = "alpha_0p5"
+        digests = {"dataset.npz": REFERENCE_SHA256, "BSA_only_OLS.npz": REGRESSION_SHA256,
+                   "panel_membership.csv": PANELS_SHA256}
+    else:
+        evidence = load_json(fresh_manifest)
+        arm, digests = evidence["arm"], evidence["files_sha256"]
+        verified_file(directory / "brainbeacon/PREDICTION_SEAL.json", digests["PREDICTION_SEAL.json"])
     if (
         seal["status"] != "PASS_PREDICTION_SEAL_BEFORE_ROI_OSM_SCORING"
         or seal["target_osm_counts_read"]
-        or seal["arm"] != "alpha_0p5"
+        or seal["arm"] != arm
     ):
         raise ValueError("Expected the BrainBeacon fit selected on outside-ROI development cells.")
     masks_path = verified_file(directory / "bsa_masks.npz", seal["target_bsa_masks_sha256"])
@@ -161,7 +169,7 @@ def score_fig5n(directory):
         effects["neighbor"].append(delta[unedited[i]].mean(axis=0))
     models = {"BrainBeacon": {group: np.stack(values) for group, values in effects.items()}}
 
-    regression = verified_file(directory / "BSA_only_OLS.npz", REGRESSION_SHA256)
+    regression = verified_file(directory / "BSA_only_OLS.npz", digests["BSA_only_OLS.npz"])
     with np.load(regression, allow_pickle=False) as ols:
         for key, expected in (("gene_ids", genes), ("fraction_pct", fractions), ("mask_seed", seeds)):
             if not np.array_equal(ols[key], expected):
@@ -172,7 +180,7 @@ def score_fig5n(directory):
         raise ValueError("The regression baseline must use one response vector per mask for both groups.")
 
     # The observed ROI is opened only after all predicted responses have been computed.
-    reference = verified_file(directory / "dataset.npz", REFERENCE_SHA256)
+    reference = verified_file(directory / "dataset.npz", digests["dataset.npz"])
     with np.load(reference, allow_pickle=False) as data:
         bsa, osm = data["control_indices"], data["reference_indices"]
         if (
@@ -188,7 +196,7 @@ def score_fig5n(directory):
         observed = np.log1p(counts[osm]).mean(axis=0) - np.log1p(counts[bsa]).mean(axis=0)
         target = np.flatnonzero(data["target_mask"]).item()
 
-    members = pd.read_csv(verified_file(directory / "panel_membership.csv", PANELS_SHA256))
+    members = pd.read_csv(verified_file(directory / "panel_membership.csv", digests["panel_membership.csv"]))
     panels = {}
     for panel, size in PANELS.items():
         subset = members[members["panel_id"] == panel]
