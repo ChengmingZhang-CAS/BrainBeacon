@@ -2076,3 +2076,1111 @@ def run_prediction_pipeline(
 
     print(f"\n--- Pipeline finished successfully. All outputs are in {output_folder} ---")
     return adata
+
+
+def _get_label_transfer_config(stage2_config):
+    """Read opt-in flags without modifying the caller's config."""
+    from copy import deepcopy
+
+    config = deepcopy((stage2_config or {}).get("label_transfer") or {})
+    flags = ("use_expr", "use_cls", "use_teacher", "use_homo")
+
+    for name in flags:
+        config.setdefault(name, False)
+        if not isinstance(config[name], bool):
+            raise TypeError(f"label_transfer.{name} must be a bool")
+
+    if config["use_teacher"] and not config["use_cls"]:
+        raise ValueError("use_teacher=True requires use_cls=True")
+
+    return config
+
+# Append these top-level definitions after the existing functions.
+# Generated for the inspected local master; existing helpers are excluded.
+
+def _transfer_expression_matrix(adata, homo_order, stats=None):
+    """Normalize expression in a fixed HOMO order without changing adata."""
+    from sklearn.preprocessing import normalize
+
+    homo_order = [str(value) for value in homo_order]
+    if not homo_order or len(set(homo_order)) != len(homo_order):
+        raise ValueError("homo_order must be nonempty and unique")
+    if adata.n_obs == 0:
+        raise ValueError("Expression input has no cells")
+    available = set(adata.var["homo_connect_id"].astype(str))
+    missing = set(homo_order) - available
+    if missing:
+        raise ValueError(f"Missing {len(missing)} required HOMO groups")
+
+    counts = sparse.csr_matrix(adata.X, copy=True)
+    if not np.isfinite(counts.data).all() or (counts.data < 0).any():
+        raise ValueError("Expression input must be finite and nonnegative")
+    value = homo_profile_matrix_from_expression(adata, counts, homo_order)
+    value = value.astype(np.float32)
+    totals = np.asarray(value.sum(axis=1)).ravel()
+    value = value.multiply((1e4 / np.maximum(totals, 1e-8))[:, None]).tocsr()
+    value.data = np.log1p(value.data)
+
+    if stats is None:
+        means = np.asarray(value.mean(axis=0)).ravel()
+        positive = means[means > 0]
+        if not len(positive):
+            raise ValueError("Expression input contains no positive counts")
+        floor = max(0.01, float(np.quantile(positive, 0.1)))
+        stats = {
+            "homo_order": homo_order,
+            "log_means": means.copy(),
+            "floor": floor,
+            "denominators": np.sqrt(np.maximum(means, floor)),
+        }
+
+    if list(stats["homo_order"]) != homo_order:
+        raise ValueError("Normalization stats have a different HOMO order")
+    denominators = np.asarray(stats["denominators"], dtype=np.float32)
+    if (denominators.shape != (len(homo_order),)
+            or not np.isfinite(denominators).all()
+            or (denominators <= 0).any()):
+        raise ValueError("Invalid normalization denominators")
+
+    value = normalize(value.multiply(1.0 / denominators[None, :]).tocsr())
+    if not np.isfinite(value.data).all():
+        raise ValueError("Expression normalization produced nonfinite values")
+    return value, stats
+
+
+def _transfer_options(stage2_config):
+    """Resolve task-local defaults without changing shared Stage2 defaults."""
+    options = {
+        "expr_dim": 128, "expr_weight": 0.5,
+        "source_ce_weight": 0.5, "query_recon_weight": 0.3,
+        "teacher_weight": 0.1, "teacher_neighbors": 50,
+        "teacher_smoothing": 0.05, "cosine_scale": 5.0,
+        "label_smoothing": 0.05, "recon_scope": "joint",
+        "relative_pe": 0.01, "epochs": 200, "lr": 5e-4,
+        "weight_decay": 1e-8, "context_size": 1000,
+    }
+    options.update(_get_label_transfer_config(stage2_config))
+    if "spatial" in options:
+        options["spatial"] = _transfer_spatial_options(options["spatial"])
+        options["relative_pe"] = (options["spatial"]["pe_weight"]
+                                  if options["spatial"]["use_pe"] else 0.0)
+    if options["recon_scope"] not in {"joint", "ref", "none"}:
+        raise ValueError("recon_scope must be joint, ref, or none")
+    for key in ("expr_weight", "label_smoothing", "teacher_smoothing"):
+        if not 0 <= options[key] <= 1:
+            raise ValueError(f"{key} must be in [0, 1]")
+    for key in ("source_ce_weight", "query_recon_weight", "teacher_weight", "relative_pe"):
+        if options[key] < 0:
+            raise ValueError(f"{key} must be nonnegative")
+    for key in ("expr_dim", "teacher_neighbors", "epochs", "context_size"):
+        if not isinstance(options[key], int) or options[key] <= 0:
+            raise ValueError(f"{key} must be a positive integer")
+    if options["lr"] <= 0 or options["weight_decay"] < 0:
+        raise ValueError("Invalid optimizer settings")
+    return options
+
+
+def _transfer_dictionary(gene_dict):
+    """Read the canonical vocabulary; native gene IDs must match its index."""
+    if isinstance(gene_dict, pd.DataFrame):
+        table = gene_dict.copy()
+    elif hasattr(gene_dict, "var"):
+        table = gene_dict.var.copy()
+    else:
+        table = sc.read_h5ad(str(gene_dict)).var.copy()
+    table.index = table.index.astype(str)
+    if not table.index.is_unique:
+        raise ValueError("Gene vocabulary contains duplicate IDs")
+    if "homo_connect_id" not in table:
+        raise KeyError("Gene vocabulary is missing homo_connect_id")
+    return table
+
+
+def _prepare_transfer_inputs(reference, queries, label_key, gene_dict,
+                             max_cells_per_label=100, n_hvg=5000,
+                             min_genes=1, min_cells=1, counts_layer=None,
+                             seed=42, prepared=False):
+    """Prepare native counts using source-only HVGs and a common HOMO panel.
+
+    prepared=True preserves existing sampled cells, genes and BB embeddings.
+    This mode is for explicitly prepared/cached inputs, not arbitrary embeddings.
+    Query annotations are never used for sampling, feature selection or fitting.
+    """
+    import anndata as ad
+
+    if not isinstance(queries, dict) or not queries:
+        raise ValueError("queries must be a nonempty dict of named AnnData objects")
+    if any(not isinstance(k, str) or not k or k == "reference" for k in queries):
+        raise ValueError("Query names must be nonempty strings other than reference")
+    if label_key is None or label_key not in reference.obs:
+        raise KeyError("A reference label column is required")
+    dictionary = _transfer_dictionary(gene_dict)
+    domains = {"reference": reference, **queries}
+    result, audit = {}, {}
+    for name, original in domains.items():
+        if not original.obs_names.is_unique or not original.var_names.is_unique:
+            raise ValueError(f"{name}: cell and gene IDs must be unique")
+        data = original.copy()
+        if name == "reference" and data.obs[label_key].isna().any():
+            raise ValueError("Reference labels contain missing values")
+        if not prepared and name == "reference":
+            data, _ = sample_cells_by_label(data, label_key, max_cells_per_label, seed)
+        source_x = data.X if counts_layer is None else data.layers[counts_layer]
+        counts = sparse.csr_matrix(source_x, copy=True)
+        if not np.isfinite(counts.data).all() or (counts.data < 0).any():
+            raise ValueError(f"{name}: counts must be finite and nonnegative")
+        if not np.equal(counts.data, np.floor(counts.data)).all():
+            raise ValueError(f"{name}: supply raw integer counts, not log-normalized data")
+        data.X = counts
+        if not prepared:
+            keep = np.asarray((counts > 0).sum(axis=1)).ravel() >= min_genes
+            data = data[keep].copy()
+        if not data.n_obs:
+            raise ValueError(f"{name}: no cells remain")
+        keep = data.var_names.astype(str).isin(dictionary.index)
+        if not keep.any():
+            raise ValueError(f"{name}: gene IDs do not match the canonical vocabulary")
+        if prepared and not keep.all():
+            raise ValueError(f"{name}: prepared inputs include unknown vocabulary genes")
+        data = data[:, keep].copy()
+        data.var = dictionary.loc[data.var_names.astype(str)].copy()
+        groups = data.var["homo_connect_id"].astype(str)
+        eligible = groups.map(valid_homo_value).to_numpy(bool)
+        eligible &= ~groups.str.lower().isin({"na", ""}).to_numpy()
+        if "mean_stereo" in data.var:
+            means = pd.to_numeric(data.var["mean_stereo"], errors="coerce").to_numpy()
+            eligible &= np.isfinite(means) & (means > 0)
+        if prepared and not eligible.all():
+            raise ValueError(f"{name}: prepared genes include invalid HOMO/corpus-mean entries")
+        data = data[:, eligible].copy()
+        labels = data.obs[label_key].astype(str).to_numpy().copy() if name == "reference" else None
+        coordinates = None
+        if "spatial" in data.obsm:
+            coordinates = np.asarray(data.obsm["spatial"], dtype=np.float32).copy()
+            if coordinates.ndim != 2 or coordinates.shape[1] < 2 or not np.isfinite(coordinates[:, :2]).all():
+                raise ValueError(f"{name}: spatial coordinates must have two finite columns")
+            coordinates = coordinates[:, :2]
+        data.obs = pd.DataFrame(index=data.obs_names.copy())
+        if labels is not None:
+            data.obs[label_key] = labels
+        if coordinates is not None:
+            data.obsm["spatial"] = coordinates
+        if not prepared:
+            data.obsm.pop("bb_emb", None)
+            data.obsm.pop("rna_emb", None)
+        result[name] = data
+        audit[name] = {"input_cells": original.n_obs, "retained_cells": data.n_obs}
+
+    common = set.intersection(*(set(d.var.homo_connect_id.astype(str)) for d in result.values()))
+    if not common:
+        raise ValueError("No common measured HOMO groups across reference and queries")
+    if prepared:
+        if any(set(d.var.homo_connect_id.astype(str)) != common for d in result.values()):
+            raise ValueError("Prepared inputs must already share exactly the same HOMO panel")
+        selected = result["reference"].var_names.astype(str).tolist()
+    else:
+        source = result["reference"]
+        keep = source.var.homo_connect_id.astype(str).isin(common).to_numpy()
+        keep &= np.asarray((source.X > 0).sum(axis=0)).ravel() >= min_cells
+        candidate = source[:, keep].copy()
+        x = candidate.X.astype(np.float32).tocsr(copy=True)
+        x = x.multiply((1e4 / np.maximum(np.asarray(x.sum(1)).ravel(), 1e-8))[:, None]).tocsr()
+        detection = np.asarray((x > 0).mean(axis=0)).ravel()
+        x.data = np.log1p(x.data)
+        ranking = ad.AnnData(X=x, var=pd.DataFrame(index=candidate.var_names.copy()))
+        sc.pp.highly_variable_genes(ranking, n_top_genes=min(n_hvg, candidate.n_vars), flavor="seurat")
+        ranks = ranking.var.copy()
+        ranks = ranks.loc[detection >= 0.01].sort_values("dispersions_norm", ascending=False, kind="stable")
+        if len(ranks) < n_hvg:
+            raise ValueError(f"Only {len(ranks)} eligible source genes; reduce n_hvg explicitly")
+        selected = ranks.index[:n_hvg].astype(str).tolist()
+    selected_groups = sorted(set(result["reference"].var.loc[selected, "homo_connect_id"].astype(str)))
+    for name, data in result.items():
+        keep = data.var_names.isin(selected) if name == "reference" else data.var.homo_connect_id.astype(str).isin(selected_groups).to_numpy()
+        result[name] = data[:, keep].copy()
+        if set(result[name].var.homo_connect_id.astype(str)) != set(selected_groups):
+            raise ValueError(f"{name}: selected HOMO coverage is incomplete")
+    return result, {"groups": selected_groups, "source_genes": result["reference"].var_names.astype(str).tolist(),
+                    "cohorts": audit, "prepared": prepared, "query_labels_used": False}
+
+
+def _fit_transfer_expression(domains, groups, dimension=128, seed=42):
+    """Fit SVD on reference only; use each full cohort's normalization stats."""
+    from sklearn.decomposition import TruncatedSVD
+
+    if min(domains["reference"].n_obs, len(groups)) < dimension:
+        raise ValueError("expr_dim exceeds the reference cell or HOMO-group count")
+    projector, statistics = None, {}
+    for name in ["reference"] + [n for n in domains if n != "reference"]:
+        matrix, statistics[name] = _transfer_expression_matrix(domains[name], groups)
+        if name == "reference":
+            projector = TruncatedSVD(n_components=dimension, n_iter=7, random_state=seed).fit(matrix)
+        values = projector.transform(matrix).astype(np.float32)
+        if not np.isfinite(values).all():
+            raise ValueError(f"{name}: expression embedding contains nonfinite values")
+        domains[name].obsm["rna_emb"] = values
+    return projector, statistics
+
+
+def _build_transfer_teacher(reference_rna, labels, query_rna, neighbors=50, smoothing=0.05):
+    """Build a frozen source-label KNN teacher without query truth."""
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.preprocessing import normalize
+
+    if len(reference_rna) < neighbors:
+        raise ValueError("The reference has fewer cells than teacher_neighbors")
+    teacher = KNeighborsClassifier(n_neighbors=neighbors, weights="distance", metric="cosine",
+                                  algorithm="brute", n_jobs=2)
+    teacher.fit(normalize(reference_rna), np.asarray(labels, dtype=str))
+    targets = {}
+    for name, values in query_rna.items():
+        p = teacher.predict_proba(normalize(values)).astype(np.float32)
+        p /= p.sum(axis=1, keepdims=True)
+        targets[name] = {"probabilities": (1 - smoothing) * p + smoothing / len(teacher.classes_),
+                         "weights": p.max(axis=1) ** 2}
+    return teacher.classes_.astype(str), targets
+
+
+def _transfer_stage1_config(stage1_config=None):
+    """Return a task-local frozen mixed-L0 preset; never mutate global presets."""
+    from copy import deepcopy
+    from brainbeacon.configs.stage1_config import stage1_config as defaults
+
+    config = deepcopy(defaults)
+    config.update(use_hvg=False, emb_layer=0, batch_size=16, num_workers=0, strict_load=False,
+                  use_gene_id_emb=False, use_homo_emb=True, use_esm_emb=True,
+                  use_rna_type_emb=True, use_pos_emb=False,
+                  use_gene_deviation=False, use_cell_density=False,
+                  use_mean_norm=True, comp_center=["esm"],
+                  comp_scale={"esm": 0.1, "pos": 0.1, "rna": 0.1})
+    if stage1_config:
+        config.update(deepcopy(stage1_config))
+    if config.get("use_hvg"):
+        raise ValueError("The transfer panel is already selected; Stage1 use_hvg must be False")
+    return config
+
+
+def _transfer_coordinates(data):
+    """Return normalized spatial coordinates, or native missing coordinates."""
+    if "spatial" not in data.obsm:
+        return np.full((data.n_obs, 2), -1.0, dtype=np.float32)
+    xy = np.asarray(data.obsm["spatial"], dtype=np.float32)[:, :2].copy()
+    if not np.isfinite(xy).all():
+        raise ValueError("Spatial coordinates contain nonfinite values")
+    return ((xy - xy.min(axis=0)) / (np.ptp(xy, axis=0) + 1e-8)).astype(np.float32)
+
+
+def _load_transfer_backbone(stage2_config, gene_dict, checkpoint, bb_dimension):
+    """Construct the current native Stage2 and load every native parameter."""
+    from copy import deepcopy
+    import torch
+    from brainbeacon.configs.stage2_config import stage2_config as defaults
+    from brainbeacon.bbcellformer.model.cellformer import OmicsFormer
+
+    table = _transfer_dictionary(gene_dict)
+    config = deepcopy(defaults)
+    config.update(deepcopy(stage2_config or {}))
+    config.pop("label_transfer", None)
+    if (config.get("mask_type", "hidden") != "hidden" or config.get("head_type") is not None
+            or config.get("latent_mod", "vae") != "vae"):
+        raise ValueError("Transfer extensions require the native hidden-mask decoder model")
+    if config.get("dsbn") or config.get("dar") or config.get("ecs") or config.get("input_covariate"):
+        raise ValueError("This transfer adapter requires LN and no auxiliary covariate/adversarial objectives")
+    config.update(gene_list=table.index.tolist(), out_dim=len(table),
+                  bb_emb_dim=bb_dimension, gene_emb=None)
+    native = OmicsFormer(**config)
+    if checkpoint is not None:
+        payload = torch.load(str(checkpoint), map_location="cpu", weights_only=False)
+        state = payload.get("model_state_dict", payload)
+        wanted = native.state_dict()
+        missing = [k for k, v in wanted.items() if k not in state or state[k].shape != v.shape]
+        if missing:
+            raise ValueError(f"Native Stage2 checkpoint is incomplete: {missing[:8]}")
+        native.load_state_dict({k: state[k] for k in wanted}, strict=True)
+    config.pop("gene_emb", None)
+    return native, config
+
+
+def _build_transfer_model(native, options, class_names):
+    """Wrap current Stage2 modules locally; never patch global model methods."""
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+    from brainbeacon.bbcellformer.utils.data import XDict
+
+    if not any(options[name] for name in ("use_expr", "use_cls", "use_teacher", "use_homo")):
+        return native
+    if native.embedder.inject_covariate or native.pre_latent_norm.type != "ln":
+        raise ValueError("Unexpected native Stage2 covariate or normalization configuration")
+
+    class TransferStage2(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.native = native
+            self.options = dict(options)
+            hidden = native.bb_norm.normalized_shape[0]
+            latent = native.latent.get_layer("vae").hid_2mu.out_features
+            if options["use_expr"]:
+                with torch.random.fork_rng(devices=[]):
+                    torch.random.default_generator.manual_seed(42)
+                    self.expr_projection = nn.Linear(options["expr_dim"], hidden, bias=False)
+                    nn.init.orthogonal_(self.expr_projection.weight)
+            if options["use_cls"]:
+                self.source_label_head = nn.Linear(latent, len(class_names))
+                self.source_label_head.bias.requires_grad_(False)
+            if native.use_hidden_pe:
+                for p in native.embedder.pe_enc.parameters():
+                    p.requires_grad_(False)
+
+        def forward(self, item, encode_only=False):
+            work = XDict(dict(item))
+            h = self.native.linear_bb(work["bb_emb"])
+            if self.options["use_expr"]:
+                rna = work.get("rna_emb")
+                if rna is None or rna.shape != (len(h), self.options["expr_dim"]):
+                    raise ValueError("Aligned expression embeddings are required")
+                projected = self.expr_projection(F.normalize(rna.to(h.dtype), dim=1))
+                weight = self.options["expr_weight"]
+                h = (1 - weight) * F.normalize(h, dim=1) + weight * F.normalize(projected, dim=1)
+            if self.native.use_hidden_pe:
+                xy = work["coord"]
+                raw = self.native.embedder.pe_enc(xy)
+                valid = (xy[:, 0] >= 0) & (xy[:, 1] >= 0)
+                ratio = (h.detach().norm(dim=1, keepdim=True)
+                         / raw.detach().norm(dim=1, keepdim=True).clamp_min(1e-8))
+                pe = torch.where(valid[:, None], raw * ratio, torch.zeros_like(raw))
+                h = h + self.options["relative_pe"] * pe
+            work["h"] = self.native.bb_norm(h)
+            if not encode_only:
+                work = self.native.mask_model.apply_mask(work)
+            work["h"] = self.native.encoder(work)["hidden"]
+            work["h"] = self.native.pre_latent_norm(work)
+            work["h"], kl = self.native.latent(work)
+            output = {"latent": work["h"], "raw_kl": kl, "item": work}
+            if not encode_only:
+                output.update(self.native.decoder(work))
+            if self.options["use_cls"]:
+                output["logits"] = self.options["cosine_scale"] * F.linear(
+                    F.normalize(work["h"], dim=1), F.normalize(self.source_label_head.weight, dim=1))
+            return output
+
+    return TransferStage2()
+
+
+def _build_transfer_dataset(domains, labels, class_names, query_fit_rows=None,
+                            query_fit_cells=2000, seed=42, training_names=None):
+    """Build one aligned native-count bag per domain, with no query labels."""
+    import torch
+    from torch.utils.data import Dataset
+    from brainbeacon.bbcellformer.utils.data import sparse_scipy_to_tensor
+
+    class_index = {str(v): i for i, v in enumerate(class_names)}
+    rng = np.random.default_rng(seed)
+    entries, selections = {}, {}
+    for name, data in domains.items():
+        if name == "reference":
+            rows = np.arange(data.n_obs)
+        elif query_fit_rows is not None and name in query_fit_rows:
+            rows = np.asarray(query_fit_rows[name], dtype=np.int64)
+        else:
+            size = data.n_obs if query_fit_cells is None else min(query_fit_cells, data.n_obs)
+            rows = np.sort(rng.choice(data.n_obs, size=size, replace=False))
+        if rows.ndim != 1 or not len(rows) or len(np.unique(rows)) != len(rows) or rows.min() < 0 or rows.max() >= data.n_obs:
+            raise ValueError(f"{name}: invalid or duplicate fitting rows")
+        selections[name] = rows.copy()
+        codes = np.array([class_index[str(v)] for v in labels], dtype=np.int64)[rows] if name == "reference" else np.full(len(rows), -1, dtype=np.int64)
+        entry = {
+            "coord": torch.from_numpy(_transfer_coordinates(data)[rows].copy()),
+            "x_seq": sparse_scipy_to_tensor(sparse.csr_matrix(data.X[rows])),
+            "bb_emb": torch.from_numpy(np.asarray(data.obsm["bb_emb"][rows], dtype=np.float32).copy()),
+            "label": torch.from_numpy(np.column_stack([codes, rows])),
+            "gene_list": data.var_names.astype(str).tolist(),
+            "homo_ids": data.var.homo_connect_id.astype(str).tolist(),
+            "domain": name,
+        }
+        if "rna_emb" in data.obsm:
+            entry["rna_emb"] = torch.from_numpy(np.asarray(data.obsm["rna_emb"][rows], dtype=np.float32).copy())
+        entries[name] = entry
+    # Match native monitoring splits; these rows are not an independent holdout.
+    validation = {}
+    for name, entry in entries.items():
+        validation[name] = np.sort(np.random.choice(len(entry["label"]), max(1, int(len(entry["label"]) * 0.1)), replace=False))
+    names = sorted(training_names if training_names is not None else entries)
+
+    class TransferDataset(Dataset):
+        def __len__(self):
+            return len(names)
+        def __getitem__(self, index):
+            return dict(entries[names[index]])
+
+    dataset = TransferDataset()
+    dataset.entries, dataset.validation_rows, dataset.fit_rows = entries, validation, selections
+    return dataset
+
+
+def _transfer_batch(item, device, rows=None):
+    """Slice only cell-aligned tensors and preserve gene/domain metadata."""
+    import torch
+
+    result = dict(item)
+    if rows is not None:
+        idx = torch.as_tensor(rows, dtype=torch.long)
+        result["x_seq"] = result["x_seq"].index_select(0, idx).coalesce()
+        for key in ("coord", "bb_emb", "label", "rna_emb"):
+            if key in result:
+                result[key] = result[key].index_select(0, idx)
+    return {k: v.to(device) if torch.is_tensor(v) else v for k, v in result.items()}
+
+
+def _compute_transfer_loss(model, output, teacher_targets, n_queries, kl_divisors=None):
+    """Combine native/HOMO NB+KL as one block with source CE/query soft CE."""
+    import torch
+    from torch.nn import functional as F
+
+    options, item = model.options, output["item"]
+    source = item["domain"] == "reference"
+    zero = output["latent"].sum() * 0
+    generative, ce, teacher = zero, zero, zero
+    reconstruct = options["recon_scope"] == "joint" or (source and options["recon_scope"] == "ref")
+    if reconstruct:
+        idx = torch.tensor([model.native.embedder.feat_enc.gene_index[g] for g in item["gene_list"]], device=output["mean"].device)
+        truth = item["x_seq"].to_dense()
+        mean, theta = output["mean"][:, idx], output["disp"][:, idx]
+        masked = item["input_mask"].sum(dim=1) > 0
+        if not masked.any():
+            raise ValueError("No cells selected for reconstruction")
+        truth, mean, theta = truth[masked], mean[masked], theta[masked]
+        mean = mean * (truth.sum(1, keepdim=True) / mean.sum(1, keepdim=True).clamp_min(1e-10))
+        native_gene_n = truth.shape[1]
+        if options["use_homo"]:
+            groups = list(dict.fromkeys(item["homo_ids"]))
+            positions = {g: [] for g in groups}
+            for column, g in enumerate(item["homo_ids"]):
+                positions[g].append(column)
+            first = [positions[g][0] for g in groups]
+            grouped_t, grouped_m, grouped_d = truth[:, first], mean[:, first], theta[:, first]
+            for column, group in enumerate(groups):
+                columns = positions[group]
+                if len(columns) > 1:
+                    total = mean[:, columns].sum(1)
+                    extra = (mean[:, columns].square() / theta[:, columns].clamp_min(1e-10)).sum(1)
+                    grouped_t[:, column] = truth[:, columns].sum(1)
+                    grouped_m[:, column] = total
+                    grouped_d[:, column] = total.square() / extra.clamp_min(torch.finfo(mean.dtype).tiny)
+            truth, mean, theta = grouped_t, grouped_m, grouped_d
+        eps = 1e-10
+        nb = (torch.lgamma(theta + eps) + torch.lgamma(truth + 1) - torch.lgamma(truth + theta + eps)
+              + (theta + truth) * torch.log(1 + mean / (theta + eps))
+              + truth * (torch.log(theta + eps) - torch.log(mean + eps))).mean()
+        divisor = native_gene_n if kl_divisors is None else kl_divisors[item["domain"]]
+        if divisor <= 0:
+            raise ValueError("KL divisors must be positive")
+        # Preserve the recorded native loss's floating-point operation order.
+        scaled_kl = output["raw_kl"] * (native_gene_n / divisor)
+        generative = (scaled_kl + nb * native_gene_n) / native_gene_n
+    if source and options["use_cls"]:
+        ce = F.cross_entropy(output["logits"], item["label"][:, 0].long(), label_smoothing=options["label_smoothing"])
+    if not source and options["use_teacher"]:
+        stored = teacher_targets[item["domain"]]
+        rows = item["label"][:, 1].long()
+        targets = torch.as_tensor(stored["probabilities"], device=rows.device).index_select(0, rows)
+        weights = torch.as_tensor(stored["weights"], device=rows.device).index_select(0, rows)
+        teacher = (weights * -(targets * F.log_softmax(output["logits"], dim=1)).sum(1)).sum() / weights.sum().clamp_min(1e-12)
+    total = generative + options["source_ce_weight"] * ce if source else (
+        (options["query_recon_weight"] / max(n_queries, 1)) * generative
+        + (options["teacher_weight"] / max(n_queries, 1)) * teacher)
+    if not torch.isfinite(total):
+        raise FloatingPointError(f"Nonfinite transfer loss in {item['domain']}")
+    return total, {"generative": float(generative.detach()), "source_CE": float(ce.detach()), "teacher": float(teacher.detach())}
+
+
+def _transfer_spatial_options(settings=None):
+    """Validate opt-in spatial controls; existing callers retain their behavior."""
+    from numbers import Real
+
+    defaults = {
+        "use_smooth": False, "smooth_k": 25, "smooth_alpha": 0.5,
+        "use_rank": False, "rank_weight": 0.1,
+        "use_dev": False, "dev_weight": 0.01,
+        "use_density": False, "density_weight": 0.02,
+        "use_pe": True, "pe_weight": 0.01,
+    }
+    if settings is None:
+        return defaults
+    if not isinstance(settings, dict):
+        raise TypeError("label_transfer.spatial must be a dict")
+    unknown = set(settings) - set(defaults)
+    if unknown:
+        raise ValueError("Unknown spatial options: " + ", ".join(sorted(unknown)))
+    result = dict(defaults, **settings)
+    for key in ("use_smooth", "use_rank", "use_dev", "use_density", "use_pe"):
+        if not isinstance(result[key], bool):
+            raise TypeError(key + " must be a bool")
+    if isinstance(result["smooth_k"], bool) or not isinstance(result["smooth_k"], int) or result["smooth_k"] < 1:
+        raise ValueError("smooth_k must be a positive integer")
+    for key in ("smooth_alpha", "rank_weight", "dev_weight", "density_weight", "pe_weight"):
+        value = result[key]
+        if isinstance(value, bool) or not isinstance(value, Real) or not np.isfinite(value) or value < 0:
+            raise ValueError(key + " must be finite and nonnegative")
+    if result["smooth_alpha"] > 1:
+        raise ValueError("smooth_alpha must be in [0, 1]")
+    return result
+
+
+def _transfer_spatial_stage1_config(config, settings):
+    """Keep spatial settings in the saved task-local Stage1 configuration."""
+    from copy import deepcopy
+
+    result = deepcopy(config)
+    settings = _transfer_spatial_options(settings)
+    result.update(use_pos_emb=settings["use_rank"],
+                  use_gene_deviation=settings["use_dev"],
+                  use_cell_density=settings["use_density"],
+                  cd_weight=settings["density_weight"], transfer_spatial=settings)
+    result["comp_scale"] = dict(result.get("comp_scale") or {},
+                                pos=settings["rank_weight"], dev=settings["dev_weight"])
+    return result
+
+
+def _transfer_stage1_view(data, config, assay):
+    """Smooth only a private Stage1 input; leave RNA, NB and metrics untouched."""
+    from brainbeacon.tokenizer import normalize_assay_name
+
+    config = dict(config)
+    if "transfer_spatial" not in config:
+        return data, config
+    settings = _transfer_spatial_options(config["transfer_spatial"])
+    if normalize_assay_name(assay) == "snrna":
+        config.update(use_gene_deviation=False, use_cell_density=False)
+        return data, config
+    smooth = settings["use_smooth"] and settings["smooth_alpha"] > 0
+    if smooth or settings["use_dev"] or settings["use_density"]:
+        if "spatial" not in data.obsm:
+            raise ValueError("ST smooth/dev/density require obsm['spatial']")
+        xy = np.asarray(data.obsm["spatial"], dtype=np.float64)
+        if xy.ndim != 2 or xy.shape[1] < 2 or not np.isfinite(xy[:, :2]).all():
+            raise ValueError("ST spatial coordinates must have two finite columns")
+    if not smooth or data.n_obs < 2:
+        return data, config
+    view = data.copy()
+    view.obsm["spatial"] = xy[:, :2].copy()
+    k = min(settings["smooth_k"], data.n_obs - 1)
+    distances = NearestNeighbors(n_neighbors=k + 1, algorithm="ball_tree").fit(xy[:, :2]).kneighbors(xy[:, :2])[0][:, 1:]
+    sigma = float(np.median(distances))
+    if sigma <= 0:
+        positive = distances[distances > 0]
+        sigma = float(np.median(positive)) if positive.size else 1.0
+    smoothed = manual_spatial_smooth(view, n_neighbors=k, inplace=False,
+                                     sigma_mode="fixed", fixed_sigma=sigma)
+    alpha = settings["smooth_alpha"]
+    view.X = sparse.csr_matrix((1 - alpha) * view.X + alpha * smoothed, dtype=np.float32)
+    if not np.isfinite(view.X.data).all() or (view.X.data < 0).any():
+        raise FloatingPointError("Spatial smoothing produced invalid expression")
+    return view, config
+
+
+def _encode_transfer_stage1(data, gene_dict_path, checkpoint, config, species, assay, device):
+    """Reuse native Stage1 primitives with secondary cell/gene QC disabled."""
+    import torch
+    from torch.utils.data import DataLoader
+    from brainbeacon.pipeline import cell_embedding as native
+
+    data, config = _transfer_stage1_view(data, config, assay)
+    config = dict(config, gene_dict_path=str(gene_dict_path))
+    tokens = native.tokenize_adata_in_memory(
+        data.copy(), str(gene_dict_path), species=species, assay=assay,
+        use_hvg=False, n_hvg=config.get("n_hvg", 5000), min_genes=0, min_cells=0,
+        use_dev_abs=config.get("use_dev_abs", True),
+        cell_density=config.get("use_cell_density", False),
+        gene_niche=config.get("use_gene_deviation", False),
+        use_mean_norm=config.get("use_mean_norm", True),
+        hvg_log1p=config.get("hvg_log1p", False), radius_map=config.get("radius_map", "pretrain"))
+    if not np.array_equal(np.asarray(tokens["cell_raw_index"]).astype(str), data.obs_names.astype(str)):
+        raise ValueError("Stage1 tokenization changed the selected cells or their order")
+    dataset = native.InMemoryTokenDataset(tokens, max_len=config["context_length"])
+    loader = DataLoader(dataset, batch_size=config.get("batch_size", 16), shuffle=False,
+                        num_workers=config.get("num_workers", 0), pin_memory=True)
+    pipeline = native.CellEmbeddingPipeline(str(checkpoint), config, device=device)
+    pipeline.model.eval()
+    esm = torch.load(native.resolve_path("ESM_EMBED_PATH"), map_location="cpu", weights_only=False).to(device)
+    esm = pipeline.apply_homo_mean_to_esm_map(esm)
+    skip = config.get("pool_skip_tokens", 2)
+    density = config.get("cd_weight", 0.02) if config.get("use_cell_density", False) else 0.0
+    values, identities = [], []
+    with torch.inference_mode():
+        for indices, attention, homo, rna, ids, neighbor, expression in loader:
+            indices, attention, homo, rna = (v.to(device) for v in (indices, attention, homo, rna))
+            neighbor, expression = neighbor.to(device).long(), expression.to(device)
+            projected_esm = esm.index_select(0, indices.reshape(-1).long()).reshape(len(indices), indices.shape[1], -1)
+            mask = (~attention).long()
+            output = pipeline.model(indices, homo, rna, attention, projected_esm, neighbor, mask)
+            weights = None
+            if config.get("weight_mode", "expression") == "expression":
+                gene_expression = expression[:, 3:]
+                if config.get("expr_mode") == "log1pnorm":
+                    gene_expression = torch.log1p(gene_expression) / torch.log(torch.tensor(2.0, device=device))
+                gene_expression = gene_expression / gene_expression.sum(1, keepdim=True).clamp_min(1e-6)
+                weights = torch.cat([torch.zeros((len(indices), 2), device=device),
+                    torch.full((len(indices), 1), density, device=device), gene_expression], dim=1)[:, skip:]
+            pooled = native.masked_weighted_pooling(output[:, skip:], mask[:, skip:], expr_weights=weights,
+                weight_mode=config.get("weight_mode", "expression"),
+                weight_decay=config.get("weight_decay", 0.998), temperature=config.get("temperature", 300))
+            values.append(pooled.cpu().numpy())
+            identities.extend(ids)
+    if not np.array_equal(np.asarray(identities).astype(str), data.obs_names.astype(str)):
+        raise ValueError("Stage1 inference changed cell order")
+    return np.concatenate(values).astype(np.float32)
+
+
+def _transfer_stage1_embeddings(domains, gene_dict_path, stage1_checkpoint,
+                                 stage1_config, species_by_name, assay_by_name, device,
+                                 reuse_prepared=False, preserve_panel=True):
+    """Call the existing frozen Stage1; accept caches only in explicit prepared mode."""
+    from brainbeacon.pipeline.cell_embedding import run_stage1_pipeline
+
+    for name, data in domains.items():
+        if reuse_prepared and "bb_emb" in data.obsm:
+            bb = np.asarray(data.obsm["bb_emb"])
+            if bb.ndim != 2 or len(bb) != data.n_obs or not np.isfinite(bb).all():
+                raise ValueError(f"{name}: invalid prepared BB embedding")
+            continue
+        if name not in species_by_name or name not in assay_by_name:
+            raise ValueError(f"{name}: supply species_by_name and assay_by_name for Stage1")
+        config = dict(stage1_config, gene_dict_path=str(gene_dict_path))
+        if preserve_panel:
+            data.obsm["bb_emb"] = _encode_transfer_stage1(data, gene_dict_path, stage1_checkpoint,
+                config, species_by_name[name], assay_by_name[name], device)
+            continue
+        result = run_stage1_pipeline(
+            data.copy(), str(gene_dict_path), str(stage1_checkpoint), config,
+            species_by_name[name], assay_by_name[name], stage1_mode="memory", device=device)
+        if not result.obs_names.equals(data.obs_names):
+            raise ValueError(f"{name}: Stage1 changed cell order")
+        data.obsm["bb_emb"] = np.asarray(result.obsm["bb_emb"], dtype=np.float32)
+
+
+def _transfer_restore_initial_state(model, initial_state):
+    """Optional development control: map a recorded native/fusion initialization."""
+    import torch
+
+    state = torch.load(str(initial_state), map_location="cpu", weights_only=False) if isinstance(initial_state, (str, os.PathLike)) else initial_state
+    state = state.get("model_state_dict", state)
+    if set(state) == set(model.state_dict()):
+        model.load_state_dict(state, strict=True)
+        return
+    converted = {}
+    for key in model.state_dict():
+        original = key[len("native."):] if key.startswith("native.") else key
+        if key == "expr_projection.weight":
+            original = "rna_input_residual.projection.weight"
+        if original not in state or state[original].shape != model.state_dict()[key].shape:
+            raise ValueError(f"Initialization cannot provide {key}")
+        converted[key] = state[original]
+    model.load_state_dict(converted, strict=True)
+
+
+def _fit_transfer_legacy(reference, queries, stage2_config, gene_dict_path,
+                         stage1_checkpoint, stage2_checkpoint, output_dir,
+                         stage1_config, species_by_name, assay_by_name, device, label_key=None):
+    """Explicit all-off route through the current original pipeline."""
+    import anndata as ad
+    from copy import deepcopy
+    from pathlib import Path
+    from brainbeacon.configs.stage1_config import stage1_config as first_defaults
+    from brainbeacon.configs.stage2_config import stage2_config as second_defaults
+    from brainbeacon.pipeline.cell_embedding import run_stage2_pipeline
+
+    if output_dir is None:
+        raise ValueError("Provide output_dir for the original-pipeline route")
+    config = deepcopy(second_defaults)
+    config.update(deepcopy(stage2_config or {}))
+    first = deepcopy(first_defaults)
+    first.update(deepcopy(stage1_config or {}))
+    scope = _transfer_options(config)["recon_scope"]
+    config.setdefault("bb_emb_dim", first["dim_model"])
+    domains = {"reference": reference.copy()}
+    if scope == "joint":
+        domains.update({n: d.copy() for n, d in queries.items()})
+    _transfer_stage1_embeddings(domains, gene_dict_path, stage1_checkpoint, first,
+                                species_by_name, assay_by_name, device, reuse_prepared=True, preserve_panel=False)
+    data = ad.concat(list(domains.values()), keys=list(domains), label="slice", join="outer", merge="first", fill_value=0)
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    checkpoint = directory / "transfer_model.pt"
+    if checkpoint.exists():
+        raise FileExistsError(checkpoint)
+    result = run_stage2_pipeline(data, stage1_checkpoint, stage2_checkpoint, config=config,
+        do_fit=(scope != "none"), fit_epochs=config.get("epochs", 200), save_model_path=str(checkpoint), device=device)
+    return {"format": "brainbeacon-label-transfer-v1", "legacy": True,
+            "model": None, "native_checkpoint": str(checkpoint), "native_config": config,
+            "stage1_config": first, "stage1_checkpoint": str(stage1_checkpoint),
+            "gene_dict_path": str(gene_dict_path), "options": _transfer_options(config),
+            "class_names": np.unique(reference.obs[label_key].astype(str)) if label_key in reference.obs else [],
+            "reference_labels": reference.obs[label_key].astype(str).to_numpy().copy() if label_key in reference.obs else None,
+            "reference_z": np.asarray(result.obsm["X_emb"])[result.obs["slice"].astype(str).eq("reference").to_numpy()].copy(),
+            "panel": None, "projector": None, "normalization_stats": {},
+            "species_by_name": dict(species_by_name), "assay_by_name": dict(assay_by_name),
+            "spatial_by_name": {}, "fit_rows": {}, "history": [], "legacy_result": result}
+
+
+def fit_label_transfer(reference, queries, label_key, gene_dict_path,
+                       stage1_checkpoint, stage2_checkpoint, stage2_config,
+                       *, species_by_name=None, assay_by_name=None,
+                       stage1_config=None, output_dir=None, prepared=False,
+                       max_cells_per_label=100, n_hvg=5000, counts_layer=None,
+                       min_genes=1, min_cells=1, query_fit_rows=None,
+                       query_fit_cells=2000, kl_divisors=None,
+                       initial_state=None, spatial_by_name=None,
+                       seed=42, device="cuda", steps_per_dataset=1):
+    """Fit the optional transfer workflow with frozen Stage1 and native Stage2.
+
+    All flags off delegates to the original pipeline, without new preprocessing.
+    prepared=True explicitly reuses already selected cells/genes/BB embeddings.
+    kl_divisors=None uses the observed native gene count, as native NB+KL averaging.
+    A per-domain mapping can reproduce an explicitly recorded historical run.
+    Query true labels are not used. The monitoring split is not a held-out test.
+    steps_per_dataset controls consecutive updates per domain in the optional
+    transfer loop; its default of one preserves the original update order.
+    """
+    from copy import deepcopy
+    import torch
+    from torch.utils.data import DataLoader
+    from brainbeacon.tokenizer import set_seed
+    from brainbeacon.pipeline.cell_embedding import apply_stage2_input_mode
+
+    options = _transfer_options(stage2_config)
+    if (isinstance(steps_per_dataset, bool) or not isinstance(steps_per_dataset, int)
+            or steps_per_dataset < 1):
+        raise ValueError("steps_per_dataset must be a positive integer")
+    species_by_name, assay_by_name = dict(species_by_name or {}), dict(assay_by_name or {})
+    if not any(options[n] for n in ("use_expr", "use_cls", "use_teacher", "use_homo")):
+        if steps_per_dataset != 1:
+            raise ValueError("steps_per_dataset > 1 applies only to the optional transfer loop")
+        if "spatial" in options and options["spatial"] != _transfer_spatial_options():
+            raise ValueError("Spatial controls require an optional transfer mode; keep base unchanged")
+        bundle = _fit_transfer_legacy(reference, queries, stage2_config, gene_dict_path,
+            stage1_checkpoint, stage2_checkpoint, output_dir, stage1_config,
+            species_by_name, assay_by_name, device, label_key)
+        save_label_transfer(bundle, output_dir)
+        return bundle
+    if options["recon_scope"] == "none" and not options["use_cls"]:
+        raise ValueError("At least reconstruction or reference classification must train the model")
+    set_seed(seed, deterministic=True)
+    domains, panel = _prepare_transfer_inputs(reference, queries, label_key, gene_dict_path,
+        max_cells_per_label, n_hvg, min_genes, min_cells, counts_layer, seed, prepared)
+    labels = domains["reference"].obs[label_key].astype(str).to_numpy().copy()
+    class_names = np.unique(labels)
+    if options["use_cls"] and len(class_names) < 2:
+        raise ValueError("Classification requires at least two reference labels")
+    first_config = _transfer_stage1_config(stage1_config)
+    if "spatial" in options:
+        first_config = _transfer_spatial_stage1_config(first_config, options["spatial"])
+    _transfer_stage1_embeddings(domains, gene_dict_path, stage1_checkpoint, first_config,
+        species_by_name, assay_by_name, device, reuse_prepared=prepared)
+    bb_dimension = domains["reference"].obsm["bb_emb"].shape[1]
+    projector, statistics = None, {}
+    if options["use_expr"] or options["use_teacher"]:
+        projector, statistics = _fit_transfer_expression(domains, panel["groups"], options["expr_dim"], seed)
+    teacher = {}
+    if options["use_teacher"]:
+        teacher_classes, teacher = _build_transfer_teacher(domains["reference"].obsm["rna_emb"], labels,
+            {n: d.obsm["rna_emb"] for n, d in domains.items() if n != "reference"},
+            options["teacher_neighbors"], options["teacher_smoothing"])
+        if not np.array_equal(teacher_classes, class_names):
+            raise ValueError("Teacher and classification label orders differ")
+    for data in domains.values():
+        apply_stage2_input_mode(data, stage2_config or {})
+    spatial = {n: n != "reference" for n in domains}
+    spatial.update(spatial_by_name or {})
+    for name, data in domains.items():
+        if assay_by_name.get(name, "").lower() == "snrna":
+            spatial[name] = False
+        if not spatial[name]:
+            data.obsm.pop("spatial", None)
+    names = ["reference"] + [n for n in queries if options["recon_scope"] == "joint" or options["use_teacher"]]
+    if kl_divisors is not None:
+        kl_divisors = {n: float(v) for n, v in kl_divisors.items()}
+        if any(n not in kl_divisors for n in names) or any(v <= 0 for v in kl_divisors.values()):
+            raise ValueError("kl_divisors must provide a positive value for every training domain")
+    # Feature computation must not change the native fitting RNG sequence.
+    set_seed(seed, deterministic=True)
+    dataset = _build_transfer_dataset(domains, labels, class_names, query_fit_rows,
+                                      query_fit_cells, seed, names)
+    native_cfg = deepcopy(stage2_config or {})
+    native_cfg.update(mask_type="hidden", sampling_mode="random", max_batch_size=options["context_size"])
+    if "spatial" in options:
+        native_cfg.update(use_hidden_pe=options["spatial"]["use_pe"],
+                          pe_weight=options["relative_pe"])
+    native, native_cfg = _load_transfer_backbone(native_cfg, gene_dict_path, stage2_checkpoint, bb_dimension)
+    model = _build_transfer_model(native, options, class_names)
+    if initial_state is not None:
+        _transfer_restore_initial_state(model, initial_state)
+    model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=options["lr"], weight_decay=options["weight_decay"])
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", patience=5, factor=0.9)
+    loader = DataLoader(dataset, batch_size=None, shuffle=True, num_workers=0)
+    history, best, best_loss, best_epoch = [], None, float("inf"), None
+    n_queries = len(queries)
+    for epoch in range(options["epochs"]):
+        model.train()
+        if epoch < 5:
+            for group in optimizer.param_groups:
+                group["lr"] = options["lr"] * (epoch + 1) / 5
+        training = []
+        for item in loader:
+            for _ in range(steps_per_dataset):
+                output = model(_transfer_batch(item, device))
+                loss, _ = _compute_transfer_loss(model, output, teacher, n_queries, kl_divisors)
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                optimizer.step()
+                training.append(float(loss.detach()))
+        scheduler.step(float(np.mean(training)))
+        model.eval()
+        monitoring = []
+        with torch.no_grad():
+            for bag in loader:
+                name = bag["domain"]
+                item = _transfer_batch(bag, device, dataset.validation_rows[name])
+                loss, _ = _compute_transfer_loss(model, model(item), teacher, n_queries, kl_divisors)
+                monitoring.append(float(loss))
+        value = float(np.mean(monitoring))
+        history.append({"epoch": epoch + 1, "training_loss": float(np.mean(training)),
+                        "monitoring_loss": value, "lr": optimizer.param_groups[0]["lr"]})
+        if value <= best_loss:
+            best_loss, best_epoch = value, epoch + 1
+            best = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if epoch == 0 or (epoch + 1) % 25 == 0 or epoch + 1 == options["epochs"]:
+            print(f"Transfer epoch {epoch + 1}: train={np.mean(training):.6f}, monitor={value:.6f}", flush=True)
+    if best is None:
+        raise RuntimeError("No finite fitted state was recorded")
+    model.load_state_dict(best, strict=True)
+    model.eval()
+    bundle = {"format": "brainbeacon-label-transfer-v1", "legacy": False,
+        "model": model, "native_config": native_cfg, "options": options,
+        "stage1_config": first_config, "stage1_checkpoint": str(stage1_checkpoint),
+        "gene_dict_path": str(gene_dict_path), "class_names": class_names,
+        "reference_labels": labels, "reference_z": None,
+        "reference_cell_ids": domains["reference"].obs_names.astype(str).to_numpy(),
+        "reference_input_norm": None, "panel": panel, "projector": projector,
+        "normalization_stats": statistics, "species_by_name": species_by_name,
+        "assay_by_name": assay_by_name, "spatial_by_name": spatial,
+        "fit_rows": dataset.fit_rows, "fit_cell_ids": {n: domains[n].obs_names[r].astype(str).to_numpy() for n, r in dataset.fit_rows.items()},
+        "domain_cell_ids": {n: d.obs_names.astype(str).to_numpy() for n, d in domains.items()},
+        "genes_by_domain": {n: d.var_names.astype(str).tolist() for n, d in domains.items()},
+        "kl_divisors": kl_divisors, "history": history, "best_epoch": best_epoch,
+        "seed": seed, "prepared_inputs": prepared, "query_truth_used": False,
+        "steps_per_dataset": steps_per_dataset}
+    bundle["reference_z"] = _encode_transfer_arrays(bundle, domains["reference"], "reference", device)
+    if output_dir is not None:
+        save_label_transfer(bundle, output_dir)
+    return bundle
+
+
+def _encode_transfer_arrays(bundle, data, cohort_name, device):
+    """Encode aligned arrays with fixed random contexts and tail padding."""
+    import torch
+
+    model = bundle["model"].to(device).eval()
+    context = bundle["options"]["context_size"]
+    n = data.n_obs
+    if not n:
+        raise ValueError("Cannot encode an empty cohort")
+    order = np.random.default_rng(42).permutation(n)
+    latent_dimension = model.native.latent.get_layer("vae").hid_2mu.out_features
+    result = np.empty((n, latent_dimension), dtype=np.float32)
+    coords = _transfer_coordinates(data) if bundle["spatial_by_name"].get(cohort_name, cohort_name != "reference") else np.full((n, 2), -1.0, dtype=np.float32)
+    with torch.inference_mode():
+        for start in range(0, n, context):
+            wanted = order[start:start + context]
+            rows = np.concatenate([wanted, np.resize(order, context - len(wanted))]) if len(wanted) < context else wanted
+            item = {"bb_emb": torch.as_tensor(np.asarray(data.obsm["bb_emb"])[rows], dtype=torch.float32, device=device),
+                    "coord": torch.as_tensor(coords[rows], dtype=torch.float32, device=device)}
+            if bundle["options"]["use_expr"]:
+                item["rna_emb"] = torch.as_tensor(np.asarray(data.obsm["rna_emb"])[rows], dtype=torch.float32, device=device)
+            result[wanted] = model(item, encode_only=True)["latent"][:len(wanted)].cpu().numpy()
+    if not np.isfinite(result).all():
+        raise FloatingPointError("Encoded Stage2 latents contain nonfinite values")
+    return result
+
+
+def encode_label_transfer(bundle, adata, *, cohort_name="query", species=None,
+                          assay="stereo", prepared=False, device="cuda"):
+    """Encode one full cohort using the saved panel/projector/model.
+
+    Pass a whole slice, not an external mini-batch: normalization and coordinates
+    are cohort-wide. Internal transformer contexts are handled here. A saved
+    cohort name must retain the saved cells and order. Use a new name for a new
+    complete slice; its normalization is fitted without any true labels.
+    prepared=True explicitly accepts a BB cache on the saved native gene panel.
+    """
+    from brainbeacon.pipeline.cell_embedding import apply_stage2_input_mode, run_stage2_pipeline
+
+    if bundle["legacy"]:
+        domains = {cohort_name: adata.copy()}
+        species_map = {cohort_name: species or bundle["species_by_name"].get(cohort_name)}
+        assay_map = {cohort_name: assay}
+        _transfer_stage1_embeddings(domains, bundle["gene_dict_path"], bundle["stage1_checkpoint"],
+            bundle["stage1_config"], species_map, assay_map, device, reuse_prepared=prepared, preserve_panel=False)
+        return run_stage2_pipeline(domains[cohort_name], bundle["stage1_checkpoint"],
+            bundle["native_checkpoint"], config=dict(bundle["native_config"], fit_only=False), do_fit=False, device=device)
+    dictionary = _transfer_dictionary(bundle["gene_dict_path"])
+    if not adata.obs_names.is_unique or not adata.var_names.is_unique:
+        raise ValueError("Cell and gene IDs must be unique")
+    data = adata[:, adata.var_names.isin(dictionary.index)].copy()
+    data.var = dictionary.loc[data.var_names].copy()
+    groups = bundle["panel"]["groups"]
+    keep = data.var.homo_connect_id.astype(str).isin(groups).to_numpy()
+    if "mean_stereo" in data.var:
+        mean = pd.to_numeric(data.var.mean_stereo, errors="coerce").to_numpy()
+        keep &= np.isfinite(mean) & (mean > 0)
+    if cohort_name == "reference":
+        keep &= data.var_names.isin(bundle["panel"]["source_genes"])
+    data = data[:, keep].copy()
+    if set(data.var.homo_connect_id.astype(str)) != set(groups):
+        raise ValueError("The query does not cover every saved HOMO group")
+    if cohort_name in bundle["domain_cell_ids"]:
+        expected_ids = bundle["domain_cell_ids"][cohort_name]
+        if not np.array_equal(data.obs_names.astype(str), expected_ids):
+            if prepared:
+                raise ValueError("Prepared caches require the original full cell list and order")
+            positions = data.obs_names.get_indexer(expected_ids)
+            if (positions < 0).any():
+                raise ValueError("A saved cohort name requires all original retained cells")
+            data = data[positions].copy()
+        expected_genes = bundle["genes_by_domain"][cohort_name]
+        if data.var_names.astype(str).tolist() != expected_genes:
+            raise ValueError("A saved cohort name requires its original native gene panel and order")
+    domains = {cohort_name: data}
+    if assay.lower() == "snrna":
+        data.obsm.pop("spatial", None)
+    _transfer_stage1_embeddings(domains, bundle["gene_dict_path"], bundle["stage1_checkpoint"],
+        bundle["stage1_config"], {cohort_name: species or bundle["species_by_name"].get(cohort_name)},
+        {cohort_name: assay}, device, reuse_prepared=prepared)
+    if bundle["options"]["use_expr"]:
+        stats = bundle["normalization_stats"].get(cohort_name)
+        matrix, _ = _transfer_expression_matrix(data, groups, stats)
+        data.obsm["rna_emb"] = bundle["projector"].transform(matrix).astype(np.float32)
+    apply_stage2_input_mode(data, bundle["native_config"])
+    data.obsm["X_emb"] = _encode_transfer_arrays(bundle, data, cohort_name, device)
+    return data
+
+
+def predict_label_transfer(bundle, adata, *, pred_key="label_pred", neighbors=50,
+                           cohort_name="query", species=None, assay="stereo",
+                           prepared=False, device="cuda"):
+    """Use the unchanged ordinary cosine KNN readout on native Stage2 latents."""
+    if bundle["reference_z"] is None or bundle["reference_labels"] is None:
+        raise ValueError("This bundle does not contain a fitted reference readout")
+    if not 0 < neighbors <= len(bundle["reference_z"]):
+        raise ValueError("Invalid readout neighbor count")
+    result = encode_label_transfer(bundle, adata, cohort_name=cohort_name, species=species,
+        assay=assay, prepared=prepared, device=device)
+    result.obs[pred_key] = run_label_transfer(bundle["reference_z"], bundle["reference_labels"],
+        result.obsm["X_emb"], method="native", K=neighbors, metric="cosine", weight_mode="distance")
+    return result
+
+
+def _transfer_file_sha256(path):
+    """Hash files incrementally, including large model checkpoints."""
+    import hashlib
+
+    value = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            value.update(block)
+    return value.hexdigest()
+
+
+def save_label_transfer(bundle, output_dir, overwrite=False):
+    """Save parameters and the complete preprocessing/readout assets together."""
+    import json
+    import joblib
+    import shutil
+    import torch
+    from pathlib import Path
+
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    names = ["transfer_model.pt", "transfer_assets.joblib", "transfer_manifest.json", "transfer_config.json"]
+    already_native = bundle["legacy"] and Path(bundle["native_checkpoint"]).resolve() == (directory / names[0]).resolve()
+    protected = names[1:] if already_native else names
+    if not overwrite and any((directory / n).exists() for n in protected):
+        raise FileExistsError("The transfer output already exists; choose a new directory")
+    checkpoint = directory / names[0]
+    temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+    if bundle["legacy"]:
+        if not already_native:
+            shutil.copyfile(bundle["native_checkpoint"], temporary)
+    else:
+        runtime = {n: {k: getattr(m, k) for k in ("step_count", "kl_weight") if hasattr(m, k)}
+                   for n, m in bundle["model"].native.latent.named_modules()
+                   if hasattr(m, "step_count") or hasattr(m, "kl_weight")}
+        payload = {"format": bundle["format"],
+                   "model_state_dict": {k: v.detach().cpu() for k, v in bundle["model"].state_dict().items()},
+                   "vae_runtime": runtime}
+        torch.save(payload, temporary)
+    if not already_native:
+        temporary.replace(checkpoint)
+    assets = {k: v for k, v in bundle.items() if k not in {"model", "legacy_result", "native_checkpoint"}}
+    assets_path = directory / names[1]
+    asset_temp = assets_path.with_name(assets_path.name + ".tmp")
+    joblib.dump(assets, asset_temp)
+    asset_temp.replace(assets_path)
+    config = {"options": bundle["options"], "native_config": bundle["native_config"],
+              "stage1_config": bundle["stage1_config"], "kl_divisors": bundle.get("kl_divisors"),
+              "seed": bundle.get("seed"), "best_epoch": bundle.get("best_epoch"),
+              "legacy": bundle["legacy"], "query_truth_used": False}
+    (directory / names[3]).write_text(json.dumps(config, indent=2), encoding="utf-8")
+    manifest = {"format": bundle["format"], "legacy": bundle["legacy"],
+                "files": {n: _transfer_file_sha256(directory / n) for n in (names[0], names[1], names[3])},
+                "gene_dict_sha256": _transfer_file_sha256(bundle["gene_dict_path"]),
+                "stage1_checkpoint_sha256": _transfer_file_sha256(bundle["stage1_checkpoint"]) if bundle["stage1_checkpoint"] and Path(bundle["stage1_checkpoint"]).is_file() else None}
+    (directory / names[2]).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return directory
+
+
+def load_label_transfer(output_dir, *, device="cuda", gene_dict_path=None, stage1_checkpoint=None):
+    """Restore the same task model and assets; never use the generic loader."""
+    import json
+    import joblib
+    import torch
+    from pathlib import Path
+
+    directory = Path(output_dir)
+    manifest = json.loads((directory / "transfer_manifest.json").read_text(encoding="utf-8"))
+    if manifest["format"] != "brainbeacon-label-transfer-v1":
+        raise ValueError("Unrecognized transfer checkpoint format")
+    for name, expected in manifest["files"].items():
+        path = directory / name
+        path.resolve().relative_to(directory.resolve())
+        if _transfer_file_sha256(path) != expected:
+            raise ValueError(f"Transfer artifact checksum mismatch: {name}")
+    bundle = joblib.load(directory / "transfer_assets.joblib")
+    if gene_dict_path is not None:
+        bundle["gene_dict_path"] = str(gene_dict_path)
+    if stage1_checkpoint is not None:
+        bundle["stage1_checkpoint"] = str(stage1_checkpoint)
+    if _transfer_file_sha256(bundle["gene_dict_path"]) != manifest["gene_dict_sha256"]:
+        raise ValueError("The canonical gene vocabulary has changed")
+    stored_stage1 = Path(bundle["stage1_checkpoint"])
+    if manifest["stage1_checkpoint_sha256"] is not None and stored_stage1.is_file():
+        if _transfer_file_sha256(stored_stage1) != manifest["stage1_checkpoint_sha256"]:
+            raise ValueError("The Stage1 checkpoint has changed")
+    if bundle["legacy"]:
+        bundle["native_checkpoint"] = str(directory / "transfer_model.pt")
+        bundle["model"] = None
+        return bundle
+    with torch.random.fork_rng(devices=[]):
+        native, _ = _load_transfer_backbone(bundle["native_config"], bundle["gene_dict_path"], None,
+                                          bundle["native_config"]["bb_emb_dim"])
+        model = _build_transfer_model(native, bundle["options"], bundle["class_names"])
+    payload = torch.load(directory / "transfer_model.pt", map_location="cpu", weights_only=False)
+    model.load_state_dict(payload["model_state_dict"], strict=True)
+    modules = dict(model.native.latent.named_modules())
+    for name, values in payload.get("vae_runtime", {}).items():
+        for key, value in values.items():
+            setattr(modules[name], key, value)
+    bundle["model"] = model.to(device).eval()
+    return bundle

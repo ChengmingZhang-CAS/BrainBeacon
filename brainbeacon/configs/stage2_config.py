@@ -58,5 +58,13 @@ stage2_config = {
   "slice_num": 3000,
   "dataset_num": 300,
   "platform_num": 10,
-  "gene_list": [None]
+  "gene_list": [None],
+  "label_transfer": {
+    "use_expr": False,  # Expression residual branch
+    "use_cls": False,  # Reference classification head
+    "use_teacher": False,  # Query supervision; requires use_cls
+    "use_homo": False,  # Homology-group reconstruction
+    "recon_scope": "joint",  # none / ref / joint
+  },
+
 }
