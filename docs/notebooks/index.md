@@ -11,7 +11,7 @@
 05_depression
 05_glioma
 05_experimental_ko
-05_fig5j_revision
+05_target_holdout
 05_experimental_oe
-05_fig5n_revision
+05_spatial_holdout
 ```
