@@ -1,26 +1,25 @@
 # In silico Perturbation
 
-## Edit gene expression
-
-`apply_gene_perturbation` takes an AnnData and a list of genes, preferably using the identifiers in `adata.var_names`. Select cells by `target_obs_names` or by matching fields in `adata.obs` with `filter_by`. Explicit cell IDs take precedence when both are supplied. `perturb_percent` can subsample the eligible cells.
-
-In `"knockout"` mode, selected expression values are set to zero. By default, a cell is eligible if at least one target gene exceeds the expression threshold. The automatic threshold uses the number of features in the input matrix. In `"overexpress"` mode, the function sets each target gene to `value` if supplied, or to that gene's maximum value in the input times `multiplier`.
-
-The function returns a copy with edited `.X` and the selected cell IDs. To measure changes in the model's representations, run BrainBeacon on the original and edited inputs and compare the embeddings as shown in the tutorials.
-
-- [Virtual Igkc knockdown](../notebooks/04_aging_ko.ipynb)
-- [Virtual Igkc overexpression](../notebooks/04_aging_oe.ipynb)
-
-## Add donor cells to a spatial niche
-
-`inject_cells_into_niche` takes target and donor AnnData objects. Use `target_filter`, `donor_filter`, and `n_inject` to choose the niche and donor cells. It assigns the selected donors coordinates near target cells and returns a combined AnnData with annotations that identify the added cells.
+Use `apply_gene_perturbation` to edit gene expression in a copy of an AnnData object. It returns the edited copy and the selected cell IDs. To estimate the model response, compare BrainBeacon embeddings from the original and edited inputs using the same fitted model.
 
 ```{eval-rst}
 .. currentmodule:: brainbeacon.pipeline.perturbation
 
 .. autosummary::
    :toctree: _autosummary
+   :template: autosummary/apply_gene_perturbation.rst
 
    apply_gene_perturbation
-   inject_cells_into_niche
 ```
+
+## Choose a perturbation
+
+| Goal | Settings | Effect on selected cells |
+| --- | --- | --- |
+| [Knock down *Igkc*](../notebooks/04_aging_ko.ipynb) | `mode="knockout"` | Set each target gene to zero. By default, at least one target must exceed the expression threshold for a cell to qualify. |
+| [Set *Igkc* to a fixed level](../notebooks/04_aging_oe.ipynb) | `mode="overexpress", value=45` | Set the target to 45 in every selected cell. An explicit `value` takes precedence over `multiplier`. |
+| [Overexpress *PTEN* in a glioma ROI](../notebooks/05_glioma.ipynb) | `mode="overexpress", multiplier=5` | Set the target to five times its maximum across **all cells in the input**, including cells outside the ROI. |
+
+## Select cells
+
+Pass cell IDs in `target_obs_names` or use `filter_by` to match columns in `adata.obs`. Explicit IDs take precedence. If you omit both, all cells are candidates. Use `perturb_percent` to sample eligible cells after any knockout filtering.
